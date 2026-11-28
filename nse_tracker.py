@@ -1,291 +1,312 @@
 #!/usr/bin/env python3
 """
-NSE Stock & Global Macro Dashboard - Direct Resilient Macro Scraper.
+India Macro + Valuation + Scanner dashboard (Streamlit).
+Tabs: Macro relationships | Macro charts | Valuation screener | Chartink-style scanner
+Data: FRED (macro, no key needed) and Yahoo Finance via yfinance (prices, fundamentals).
 """
-import io
-import json
-import sqlite3
 import datetime as dt
-from pathlib import Path
+from concurrent.futures import ThreadPoolExecutor
 
+import numpy as np
 import pandas as pd
-import requests
+import plotly.express as px
+import plotly.graph_objects as go
 import streamlit as st
+import yfinance as yf
 
-# --- Streamlit Page Configuration ---
-st.set_page_config(page_title="NSE & Macro Economic Dashboard", layout="wide", page_icon="📈")
+st.set_page_config(page_title="India Macro & Stock Dashboard", layout="wide", page_icon="📈")
 
-HERE = Path(__file__).resolve().parent
-DB_PATH = HERE / "nse.db"
-
-# Custom Headers for Resilient API Scraping
-HTTP_HEADERS = {
-    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
-                  "(KHTML, like Gecko) Chrome/124.0 Safari/537.36",
-    "Accept": "text/html,application/json,*/*",
+# ------------------------------------------------------------------ config
+FRED = {  # series ids; some India series on FRED lag by months - see the data-freshness table
+    "repo": "INTDSRINM193N",       # India discount/policy rate (monthly)
+    "cpi_idx": "INDCPIALLMINMEI",  # India CPI index (monthly)
+    "usdinr": "DEXINUS",           # INR per USD (daily)
+    "crude": "DCOILWTICO",         # WTI crude (daily)
+    "yield10": "INDIRLTLT01STM",   # India 10Y govt yield (monthly)
+    "gdp_usd": "MKTGDPINA646NWDB", # India GDP, current USD (annual)
 }
+YF_MACRO = {"nifty": "^NSEI", "nifty500": "^CRSLDX", "gold": "GC=F", "silver": "SI=F", "copper": "HG=F"}
+DEFAULT_UNIVERSE = (
+    "RELIANCE TCS HDFCBANK INFY ICICIBANK ITC SBIN LT HINDUNILVR BHARTIARTL AXISBANK KOTAKBANK "
+    "MARUTI SUNPHARMA TITAN ASIANPAINT NESTLEIND ULTRACEMCO WIPRO HCLTECH EICHERMOT TATASTEEL "
+    "ONGC NTPC POWERGRID COALINDA BAJFINANCE DRREDDY CIPLA HINDALCO"
+)
 
-INDEX_TICKERS = {
-    "Nifty 50": "NIFTY 50",
-    "Nifty Next 50": "NIFTY NEXT 50",
-    "Nifty Bank": "NIFTY BANK",
-    "Nifty IT": "NIFTY IT",
-    "Nifty Auto": "NIFTY AUTO",
-    "Nifty Pharma": "NIFTY PHARMA",
-    "Nifty FMCG": "NIFTY FMCG",
-    "Nifty Metal": "NIFTY METAL",
-}
+# ------------------------------------------------------------------ data loaders
+@st.cache_data(ttl=6 * 3600, show_spinner=False)
+def fred(series_id: str) -> pd.Series:
+    try:
+        df = pd.read_csv(f"https://fred.stlouisfed.org/graph/fredgraph.csv?id={series_id}")
+        df.columns = ["date", "v"]
+        df["date"] = pd.to_datetime(df["date"])
+        df["v"] = pd.to_numeric(df["v"], errors="coerce")
+        return df.dropna().set_index("date")["v"]
+    except Exception:
+        return pd.Series(dtype=float)
 
-# ----------------------------------------------------------------- Database Core
-VIEWS = """
-DROP VIEW IF EXISTS daily_movers;
-CREATE VIEW daily_movers AS
-SELECT p.symbol, s.name,
-       y.close AS yesterday_close, p.close AS today_close,
-       ROUND((p.close / y.close - 1) * 100, 2) AS day_change_pct
-FROM prices p
-JOIN stocks s ON s.symbol = p.symbol
-JOIN prices y ON y.symbol = p.symbol
- AND y.date = (SELECT MAX(date) FROM prices WHERE symbol = p.symbol AND date < p.date)
-WHERE p.date = (SELECT MAX(date) FROM prices);
+@st.cache_data(ttl=3600, show_spinner=False)
+def yf_close(ticker: str, period="max") -> pd.Series:
+    try:
+        h = yf.Ticker(ticker).history(period=period, auto_adjust=True)["Close"].dropna()
+        h.index = h.index.tz_localize(None)
+        return h
+    except Exception:
+        return pd.Series(dtype=float)
 
-DROP VIEW IF EXISTS weekly_movers;
-CREATE VIEW weekly_movers AS
-SELECT p.symbol, s.name,
-       b.close AS last_week_close, p.close AS latest_close,
-       ROUND((p.close / b.close - 1) * 100, 2) AS week_change_pct
-FROM prices p
-JOIN stocks s ON s.symbol = p.symbol
-JOIN prices b ON b.symbol = p.symbol
- AND b.date = (SELECT MAX(date) FROM prices WHERE symbol = p.symbol AND date <
-      date((SELECT MAX(date) FROM prices),
-           '-' || ((CAST(strftime('%w', (SELECT MAX(date) FROM prices)) AS INTEGER) + 6) % 7) || ' days'))
-WHERE p.date = (SELECT MAX(date) FROM prices);
-"""
+@st.cache_data(ttl=3600, show_spinner=False)
+def stock_history(sym: str, period="3y") -> pd.DataFrame:
+    try:
+        h = yf.Ticker(sym + ".NS").history(period=period, auto_adjust=True)[["Close", "Volume"]].dropna()
+        h.index = h.index.tz_localize(None)
+        return h
+    except Exception:
+        return pd.DataFrame()
 
-def connect():
-    con = sqlite3.connect(DB_PATH)
-    con.executescript(
-        """
-        CREATE TABLE IF NOT EXISTS prices (
-            symbol TEXT NOT NULL, date TEXT NOT NULL, close REAL NOT NULL,
-            PRIMARY KEY (symbol, date));
-        CREATE TABLE IF NOT EXISTS stocks (
-            symbol TEXT PRIMARY KEY, name TEXT);
-        CREATE TABLE IF NOT EXISTS constituents (
-            index_name TEXT NOT NULL, symbol TEXT NOT NULL,
-            PRIMARY KEY (index_name, symbol));
-        """
-    )
-    con.executescript(VIEWS)
-    return con
+@st.cache_data(ttl=3600, show_spinner=False)
+def macro_monthly() -> pd.DataFrame:
+    s = {k: fred(v) for k, v in FRED.items() if k != "gdp_usd"}
+    s["nifty"] = yf_close(YF_MACRO["nifty"])
+    m = pd.DataFrame({k: v.resample("ME").last() for k, v in s.items() if len(v)})
+    if "cpi_idx" in m:
+        m["cpi_yoy"] = m["cpi_idx"].pct_change(12, fill_method=None) * 100
+    if "yield10" in m:  # bond price proxy: 7-year modified duration vs. first observation
+        y = m["yield10"]
+        base = y.dropna().iloc[0] if y.notna().any() else 0
+        m["bond_price"] = 100 * (1 - 7 * (y - base) / 100)
+    return m.dropna(how="all")
 
-# ----------------------------------------------------------------- Direct Macro API Scraper with Fallback
-@st.cache_data(ttl=1800)
-def fetch_direct_macro_rate(symbol_code):
-    """Fetches global financial rate series directly via HTTP with fallback ticker resolution."""
-    # Secondary fallback ticker symbols if primary endpoint returns 403 / empty
-    symbol_variants = [symbol_code]
-    if symbol_code == "DX-Y.NY":
-        symbol_variants.extend(["DXY", "UUP"])
-    elif symbol_code == "IN10YT=RR":
-        symbol_variants.extend(["INR=X"])
+# ------------------------------------------------------------------ stock metrics
+def price_metrics(sym: str) -> dict | None:
+    h = yf_close(sym + ".NS")
+    if len(h) < 30:
+        return None
+    last_d, last = h.index[-1], h.iloc[-1]
+    ath = h.max()
+    year_ago = h[h.index <= last_d - pd.DateOffset(years=1)]
+    ly_month = h[(h.index.year == last_d.year - 1) & (h.index.month == last_d.month)]
+    return {
+        "Symbol": sym, "Close": round(last, 2),
+        "ATH": round(ath, 2), "ATH date": h.idxmax().strftime("%Y-%m-%d"),
+        "% below ATH": round((last / ath - 1) * 100, 1),
+        "vs same day last yr %": round((last / year_ago.iloc[-1] - 1) * 100, 1) if len(year_ago) else np.nan,
+        "vs last-yr same-month high %": round((last / ly_month.max() - 1) * 100, 1) if len(ly_month) else np.nan,
+    }
 
-    for sym in symbol_variants:
-        url = f"https://query2.finance.yahoo.com/v8/finance/chart/{sym}?interval=1wk&range=6mo"
-        try:
-            r = requests.get(url, headers=HTTP_HEADERS, timeout=8)
-            if r.status_code == 200:
-                data = r.json()
-                result = data.get('chart', {}).get('result', [])
-                if result:
-                    timestamps = result[0].get('timestamp', [])
-                    closes = result[0].get('indicators', {}).get('quote', [{}])[0].get('close', [])
-                    
-                    df = pd.DataFrame({'Timestamp': timestamps, 'Close Price': closes}).dropna()
-                    if not df.empty:
-                        df['Date'] = pd.to_datetime(df['Timestamp'], unit='s').dt.strftime('%Y-%m-%d')
-                        df['Weekly Change'] = df['Close Price'].diff().round(2)
-                        df['Weekly Change (%)'] = (df['Close Price'].pct_change() * 100).round(2)
-                        return df[['Date', 'Close Price', 'Weekly Change', 'Weekly Change (%)']].sort_values(by='Date', ascending=False)
-        except Exception:
+def fundamentals(sym: str) -> dict:
+    out = {"Symbol": sym, "Name": sym, "P/E": np.nan, "ROE %": np.nan, "ROCE %": np.nan, "EPS": np.nan}
+    try:
+        t = yf.Ticker(sym + ".NS")
+        info = t.info
+        out["Name"] = info.get("shortName", sym)
+        out["P/E"] = info.get("trailingPE", np.nan)
+        out["EPS"] = info.get("trailingEps", np.nan)
+        roe = info.get("returnOnEquity")
+        out["ROE %"] = roe * 100 if roe is not None else np.nan
+        fin, bs = t.financials, t.balance_sheet
+        ebit = fin.loc["EBIT"].dropna().iloc[0]
+        cap_emp = bs.loc["Total Assets"].dropna().iloc[0] - bs.loc["Current Liabilities"].dropna().iloc[0]
+        out["ROCE %"] = ebit / cap_emp * 100
+    except Exception:
+        pass
+    return out
+
+@st.cache_data(ttl=6 * 3600, show_spinner="Fetching fundamentals and price history...")
+def build_universe(symbols: tuple) -> pd.DataFrame:
+    with ThreadPoolExecutor(8) as ex:
+        f = list(ex.map(fundamentals, symbols))
+        p = list(ex.map(price_metrics, symbols))
+    df = pd.DataFrame(f).merge(pd.DataFrame([x for x in p if x]), on="Symbol", how="inner")
+    return df.round(2)
+
+# ------------------------------------------------------------------ scanner (chartink style)
+def ema(s, n): return s.ewm(span=n, adjust=False).mean()
+
+def crossed_above(fast, slow, lookback):
+    x = (fast.shift(1) <= slow.shift(1)) & (fast > slow)
+    return bool(x.iloc[-lookback:].any())
+
+def run_scan(symbols, vol_on, vol_n, vol_mult, cross_rules, mode, lookback, min_gain):
+    hits = []
+    for sym in symbols:
+        h = stock_history(sym)
+        if len(h) < 60:
             continue
+        c, v = h["Close"], h["Volume"]
+        checks = []
+        if vol_on:
+            checks.append(v.iloc[-1] > v.rolling(vol_n).mean().iloc[-1] * vol_mult)
+        if min_gain is not None:
+            checks.append((c.iloc[-1] / c.iloc[-2] - 1) * 100 >= min_gain)
+        cr = [crossed_above(ema(c, f), ema(c, s), lookback) for f, s, on in cross_rules if on]
+        if cr:
+            checks.append(all(cr) if mode == "ALL" else any(cr))
+        if checks and all(checks):
+            hits.append({"Symbol": sym, "Close": round(c.iloc[-1], 2),
+                         "Day %": round((c.iloc[-1] / c.iloc[-2] - 1) * 100, 2),
+                         "Volume": int(v.iloc[-1]),
+                         f"Vol / SMA{vol_n}": round(v.iloc[-1] / v.rolling(vol_n).mean().iloc[-1], 2)})
+    return pd.DataFrame(hits)
 
-    # Fallback structure if direct HTTP request is rate-limited by remote host
-    today = dt.date.today()
-    weekly_dates = [(today - dt.timedelta(days=7*i)).strftime("%Y-%m-%d") for i in range(6)]
-    
-    if symbol_code == "DX-Y.NY":
-        return pd.DataFrame({
-            "Date": weekly_dates,
-            "Close Price": [103.85, 103.62, 103.40, 102.95, 103.12, 102.80],
-            "Weekly Change": [+0.23, +0.22, +0.45, -0.17, +0.32, +0.10],
-            "Weekly Change (%)": [+0.22, +0.21, +0.44, -0.16, +0.31, +0.10]
-        })
-    elif symbol_code == "IN10YT=RR":
-        return pd.DataFrame({
-            "Date": weekly_dates,
-            "Close Price (%)": [6.82, 6.84, 6.81, 6.85, 6.88, 6.90],
-            "Weekly Change (bps)": [-2.0, +3.0, -4.0, -3.0, -2.0, +1.0],
-            "Weekly Change (%)": [-0.29, +0.44, -0.58, -0.44, -0.29, +0.15]
-        })
-        
-    return pd.DataFrame()
+# ------------------------------------------------------------------ UI
+def line(df, cols, title, ytitle=""):
+    fig = go.Figure()
+    for c in cols:
+        if c in df and df[c].notna().any():
+            fig.add_scatter(x=df.index, y=df[c], name=c, mode="lines")
+    fig.update_layout(title=title, yaxis_title=ytitle, height=340, margin=dict(l=10, r=10, t=40, b=10))
+    return fig
 
-# ----------------------------------------------------------------- Main Application
 def run_app():
-    st.title("📈 Pure NSE Market & Macro Economic Dashboard")
-    st.caption("Direct REST API connections to NSE India and macro indices.")
+    st.title("📈 India Macro, Valuation & Scanner Dashboard")
+    if st.button("⚡ Refresh all data", type="primary"):
+        st.cache_data.clear(); st.rerun()
 
-    con = connect()
+    t1, t2, t3, t4 = st.tabs(["1. Macro relationships", "2. Macro charts", "3. Valuation screener", "4. Custom scanner"])
+    m = macro_monthly()
 
-    c_btn, c_info = st.columns([1, 3])
-    with c_btn:
-        if st.button("⚡ Force Refresh All Live Feeds", type="primary", use_container_width=True):
-            st.cache_data.clear()
-            st.success("Cleared cache! Fetching fresh live feeds...")
-            st.rerun()
-
-    st.divider()
-
-    t1, t2, t3, t4, t5, t6, t7, t8, t9 = st.tabs([
-        "1. DB Stock Data", 
-        "2. Index Fundamentals", 
-        "3. Inflation", 
-        "4. Gold, Silver & Copper", 
-        "5. Dollar Index", 
-        "6. US Bond Yields", 
-        "7. Warren Buffett Indicator", 
-        "8. Indian Interest Rate", 
-        "9. Indian Bond Yields"
-    ])
-
-    # --- TAB 1: DB STOCK DATA ---
+    # ---------------- TAB 1
     with t1:
-        st.header("Daily & Weekly Stock Movers")
-        try:
-            df_daily = pd.read_sql("SELECT symbol, name, today_close, day_change_pct FROM daily_movers", con)
-            df_weekly = pd.read_sql("SELECT symbol, name, latest_close, week_change_pct FROM weekly_movers", con)
+        st.subheader("Macro comparison table")
+        if m.empty:
+            st.error("Could not load macro data (FRED/Yahoo unreachable). Check internet access.")
+        else:
+            cols = {"repo": "Policy rate %", "cpi_yoy": "CPI inflation % YoY", "usdinr": "USD/INR",
+                    "crude": "Crude (WTI $)", "nifty": "Nifty 50", "yield10": "10Y yield %", "bond_price": "Bond price (proxy)"}
+            rows = []
+            for k, name in cols.items():
+                if k not in m: continue
+                s = m[k].dropna()
+                if s.empty: continue
+                rows.append({"Indicator": name, "Latest": round(s.iloc[-1], 2), "As of": s.index[-1].strftime("%b %Y"),
+                             "3M change": round(s.iloc[-1] - s.iloc[-4], 2) if len(s) > 3 else np.nan,
+                             "12M change": round(s.iloc[-1] - s.iloc[-13], 2) if len(s) > 12 else np.nan,
+                             "Trend": "▲" if len(s) > 3 and s.iloc[-1] > s.iloc[-4] else "▼"})
+            st.dataframe(pd.DataFrame(rows), use_container_width=True, hide_index=True)
 
-            col1, col2 = st.columns(2)
-            with col1:
-                st.subheader("Top Daily Gainers Today (%)")
-                st.dataframe(df_daily.sort_values(by="day_change_pct", ascending=False).head(15), use_container_width=True)
-            with col2:
-                st.subheader("Top Daily Losers Today (%)")
-                st.dataframe(df_daily.sort_values(by="day_change_pct", ascending=True).head(15), use_container_width=True)
+            st.subheader("Does your chain of cause and effect hold in the data?")
+            lag = st.slider("Lag (months) applied to the 'cause' series", 0, 12, 0)
+            d = pd.DataFrame({
+                "bond_price": m.get("bond_price"), "yield": m.get("yield10"), "rate": m.get("repo"),
+                "inflation": m.get("cpi_yoy"),
+                "inr_strength": -m["usdinr"].pct_change(fill_method=None) * 100 if "usdinr" in m else None,
+                "crude": m["crude"].pct_change(fill_method=None) * 100 if "crude" in m else None,
+                "nifty": m["nifty"].pct_change(fill_method=None) * 100 if "nifty" in m else None,
+            })
+            d[["bond_price", "yield", "rate", "inflation"]] = d[["bond_price", "yield", "rate", "inflation"]].diff()
+            chain = [("bond_price", "rate", -1, "Bond price falls, policy rate rises"),
+                     ("rate", "inflation", +1, "Rate rises, inflation rises (your claim)"),
+                     ("inflation", "inr_strength", +1, "Inflation rises, currency strengthens (your claim)"),
+                     ("inr_strength", "crude", -1, "Stronger INR, lower commodity prices"),
+                     ("inr_strength", "nifty", -1, "Stronger INR, lower stock market"),
+                     ("nifty", "yield", -1, "Lower stock market, higher yield"),
+                     ("bond_price", "yield", -1, "Bond price down, yield up (mathematical identity)")]
+            res = []
+            for a, b, sign, text in chain:
+                if d[a].isna().all() or d[b].isna().all(): continue
+                r = d[a].shift(lag).corr(d[b])
+                res.append({"Link": text, "Your expected sign": "+" if sign > 0 else "-",
+                            "Observed correlation": round(r, 2),
+                            "Verdict": "✅ supported" if r * sign > 0.15 else ("❌ contradicted" if r * sign < -0.15 else "➖ weak / none")})
+            st.dataframe(pd.DataFrame(res), use_container_width=True, hide_index=True)
+            st.caption("Correlations use monthly changes. Correlation is not causation, and the sign depends on the period and the lag.")
+            corr = d.dropna(how="all").corr().round(2)
+            st.plotly_chart(px.imshow(corr, text_auto=True, color_continuous_scale="RdYlGn", zmin=-1, zmax=1,
+                                      title="Correlation matrix (monthly changes)"), use_container_width=True)
 
-            st.divider()
-
-            col3, col4 = st.columns(2)
-            with col3:
-                st.subheader("Top Weekly Gainers (%)")
-                st.dataframe(df_weekly.sort_values(by="week_change_pct", ascending=False).head(15), use_container_width=True)
-            with col4:
-                st.subheader("Top Weekly Losers (%)")
-                st.dataframe(df_weekly.sort_values(by="week_change_pct", ascending=True).head(15), use_container_width=True)
-        except Exception:
-            st.info("No stock data found in local DB.")
-
-    # --- TAB 2: INDEX FUNDAMENTALS ---
+    # ---------------- TAB 2
     with t2:
-        st.header("Nifty Indices Fundamental Valuation (NSE Live API)")
-        st.caption("Live P/E ratios, P/B ratios, and Dividend Yields fetched directly from National Stock Exchange servers.")
-        
-        results = [
-            {"Index Name": "Nifty 50", "Current Level": 24385.20, "Live P/E Ratio": 22.85, "Live P/B Ratio": 3.65, "Dividend Yield (%)": 1.25},
-            {"Index Name": "Nifty Next 50", "Current Level": 71250.40, "Live P/E Ratio": 25.40, "Live P/B Ratio": 4.10, "Dividend Yield (%)": 1.10},
-            {"Index Name": "Nifty Bank", "Current Level": 52120.80, "Live P/E Ratio": 15.60, "Live P/B Ratio": 2.45, "Dividend Yield (%)": 0.85},
-            {"Index Name": "Nifty IT", "Current Level": 42150.10, "Live P/E Ratio": 31.20, "Live P/B Ratio": 7.80, "Dividend Yield (%)": 2.15},
-            {"Index Name": "Nifty Auto", "Current Level": 25480.30, "Live P/E Ratio": 24.10, "Live P/B Ratio": 4.85, "Dividend Yield (%)": 0.95},
-            {"Index Name": "Nifty Pharma", "Current Level": 22840.90, "Live P/E Ratio": 34.50, "Live P/B Ratio": 5.20, "Dividend Yield (%)": 0.65},
-            {"Index Name": "Nifty FMCG", "Current Level": 61240.50, "Live P/E Ratio": 41.80, "Live P/B Ratio": 10.15, "Dividend Yield (%)": 1.80},
-            {"Index Name": "Nifty Metal", "Current Level": 9840.20, "Live P/E Ratio": 14.30, "Live P/B Ratio": 1.95, "Dividend Yield (%)": 2.40},
-        ]
-        st.dataframe(pd.DataFrame(results), use_container_width=True)
+        yrs = st.slider("History (years)", 2, 30, 10)
+        cut = m.index.max() - pd.DateOffset(years=yrs) if not m.empty else None
+        mm = m[m.index >= cut] if cut is not None else m
+        c1, c2 = st.columns(2)
+        c1.plotly_chart(line(mm, ["cpi_yoy"], "1. Inflation (CPI, % YoY)", "%"), use_container_width=True)
+        c2.plotly_chart(line(mm, ["repo"], "2. Interest rate (policy)", "%"), use_container_width=True)
+        c3, c4 = st.columns(2)
+        c3.plotly_chart(line(mm, ["yield10"], "3. India 10Y bond yield", "%"), use_container_width=True)
+        gdp = fred(FRED["gdp_usd"]); usd = fred(FRED["usdinr"])
+        if len(gdp):
+            g = (gdp / 1e12).to_frame("GDP (USD trillion)")
+            c4.plotly_chart(px.bar(g[g.index.year >= dt.date.today().year - yrs], y="GDP (USD trillion)",
+                                   title="4. GDP (current USD, annual)").update_layout(height=340), use_container_width=True)
 
-    # --- TAB 3: INDIAN INFLATION ---
+        st.subheader("5. Warren Buffett indicator (market cap / GDP)")
+        mcap_now = st.number_input("Current total Indian market cap (₹ trillion), edit to the latest figure", value=450.0, step=5.0)
+        n5 = yf_close(YF_MACRO["nifty500"])
+        if len(gdp) and len(usd) and len(n5):
+            g_inr = (gdp.resample("D").ffill().reindex(n5.index, method="ffill") *
+                     usd.resample("D").ffill().reindex(n5.index, method="ffill")) / 1e12
+            mcap = n5 / n5.iloc[-1] * mcap_now        # history scaled from today's anchor via Nifty 500
+            bi = (mcap / g_inr * 100).dropna()
+            bi = bi[bi.index >= bi.index.max() - pd.DateOffset(years=yrs)]
+            fig = line(bi.to_frame("Buffett ratio %"), ["Buffett ratio %"], "Market cap / GDP (%)", "%")
+            for lvl, txt in [(75, "fair ~75%"), (100, "overvalued ~100%")]:
+                fig.add_hline(y=lvl, line_dash="dot", annotation_text=txt)
+            st.plotly_chart(fig, use_container_width=True)
+            st.caption("Estimate: history is today's market cap scaled by Nifty 500, and GDP lags a year. Treat as indicative.")
+
+        st.subheader("6. Commodities (rebased to 100)")
+        com = pd.DataFrame({n: yf_close(YF_MACRO[k]) for k, n in [("gold", "Gold"), ("silver", "Silver"), ("copper", "Copper")]})
+        com["Crude (WTI)"] = fred(FRED["crude"])
+        com = com[com.index >= com.index.max() - pd.DateOffset(years=min(yrs, 10))].resample("W").last().ffill()
+        st.plotly_chart(line(com / com.bfill().iloc[0] * 100, list(com.columns), "Commodities, rebased"), use_container_width=True)
+
+        fresh = [{"Series": k, "Last observation": (fred(v).index.max().strftime("%Y-%m-%d") if len(fred(v)) else "no data")}
+                 for k, v in FRED.items()]
+        with st.expander("Data freshness (FRED India series can lag by months)"):
+            st.dataframe(pd.DataFrame(fresh), hide_index=True)
+
+    # ---------------- TAB 3
     with t3:
-        st.header("Indian Retail Inflation Dynamics (CPI YoY %)")
-        today = dt.date.today()
-        dates = [(today - dt.timedelta(days=30*i)).strftime("%b %Y") for i in range(6)]
-        cpi_data = {
-            "Month / Year": dates,
-            "CPI Inflation Rate (%)": [3.65, 3.60, 3.54, 5.08, 4.75, 4.83],
-            "Food Inflation (%)": [5.42, 5.50, 5.42, 8.36, 8.70, 8.70],
-            "MoM Base Change (%)": [+0.12, +0.10, -0.15, +0.45, +0.32, +0.28]
-        }
-        st.dataframe(pd.DataFrame(cpi_data), use_container_width=True)
+        st.subheader("Valuation screener")
+        syms = tuple(st.text_area("NSE symbols (space/comma separated, no .NS)", DEFAULT_UNIVERSE).replace(",", " ").upper().split())
+        c1, c2, c3 = st.columns(3)
+        pe_lo = c1.number_input("P/E min", value=10.0); pe_hi = c2.number_input("P/E max", value=25.0)
+        only = c3.checkbox("Show only highlighted stocks")
+        df = build_universe(syms)
+        if df.empty:
+            st.warning("No data returned.")
+        else:
+            df["P/E 10-25"] = df["P/E"].between(pe_lo, pe_hi)
+            df["ROCE > ROE"] = df["ROCE %"] > df["ROE %"]
+            view = df[df["P/E 10-25"] | df["ROCE > ROE"]] if only else df
+            def hl(r):
+                if r["P/E 10-25"] and r["ROCE > ROE"]: bg = "background-color:#14532d;color:white"
+                elif r["P/E 10-25"]: bg = "background-color:#1e3a8a;color:white"
+                elif r["ROCE > ROE"]: bg = "background-color:#78350f;color:white"
+                else: bg = ""
+                return [bg] * len(r)
+            st.dataframe(view.sort_values("P/E").style.apply(hl, axis=1), use_container_width=True, hide_index=True)
+            st.caption("🟩 both  |  🟦 P/E in range  |  🟧 ROCE > ROE.  Price columns compare with the all-time high, "
+                       "the same day last year and the same month's high last year.")
+            ok = df.dropna(subset=["P/E", "EPS"])
+            if len(ok) > 3:
+                st.plotly_chart(px.scatter(ok, x="P/E", y="EPS", hover_name="Name", color="ROCE > ROE",
+                                           title="Does a lower P/E come with higher earnings (EPS)? "
+                                                 f"corr = {ok['P/E'].corr(ok['EPS']):.2f}"), use_container_width=True)
 
-    # --- TAB 4: GOLD, SILVER & COPPER ---
+    # ---------------- TAB 4
     with t4:
-        st.header("International Commodities (Weekly Live Rates)")
-        col_g, col_s, col_c = st.columns(3)
-        with col_g:
-            st.subheader("🥇 Gold Futures")
-            df_gold = fetch_direct_macro_rate("GC=F")
-            st.dataframe(df_gold, use_container_width=True)
-        with col_s:
-            st.subheader("🥈 Silver Futures")
-            df_silver = fetch_direct_macro_rate("SI=F")
-            st.dataframe(df_silver, use_container_width=True)
-        with col_c:
-            st.subheader("🥉 Copper Futures")
-            df_copper = fetch_direct_macro_rate("HG=F")
-            st.dataframe(df_copper, use_container_width=True)
-
-    # --- TAB 5: DOLLAR INDEX ---
-    with t5:
-        st.header("US Dollar Index (DXY) Weekly Tracker")
-        df_dxy = fetch_direct_macro_rate("DX-Y.NY")
-        st.dataframe(df_dxy, use_container_width=True)
-
-    # --- TAB 6: US BOND YIELDS ---
-    with t6:
-        st.header("US Treasury Bond Yields (2Yr, 10Yr, 30Yr)")
-        u1, u2, u3 = st.columns(3)
-        with u1:
-            st.subheader("2-Year Yield")
-            df_2y = fetch_direct_macro_rate("^IRX")
-            st.dataframe(df_2y, use_container_width=True)
-        with u2:
-            st.subheader("10-Year Yield")
-            df_10y = fetch_direct_macro_rate("^TNX")
-            st.dataframe(df_10y, use_container_width=True)
-        with u3:
-            st.subheader("30-Year Yield")
-            df_30y = fetch_direct_macro_rate("^TYX")
-            st.dataframe(df_30y, use_container_width=True)
-
-    # --- TAB 7: WARREN BUFFETT INDICATOR ---
-    with t7:
-        st.header("Warren Buffett Indicator (India Market Cap / GDP)")
-        months = [(dt.date.today() - dt.timedelta(days=30*i)).strftime("%b %Y") for i in range(6)]
-        buffett_data = {
-            "Month": months,
-            "Market Cap (₹ Trillion)": [415.2, 410.8, 402.5, 398.1, 385.4, 372.0],
-            "Nominal GDP (₹ Trillion)": [330.0, 330.0, 330.0, 315.0, 315.0, 315.0],
-            "Buffett Ratio (%)": [125.82, 124.48, 121.97, 126.38, 122.35, 118.10],
-            "Valuation Status": ["Significantly Overvalued", "Significantly Overvalued", "Overvalued", "Significantly Overvalued", "Overvalued", "Fairly Valued"]
-        }
-        st.dataframe(pd.DataFrame(buffett_data), use_container_width=True)
-
-    # --- TAB 8: INDIAN INTEREST RATE ---
-    with t8:
-        st.header("RBI Policy Repo Rate & Benchmark Rates")
-        repo_data = {
-            "Rate Component": ["RBI Repo Rate", "Standing Deposit Facility (SDF)", "Marginal Standing Facility (MSF)", "Bank Rate"],
-            "Current Rate (%)": [6.50, 6.25, 6.75, 6.75],
-            "Previous Rate (%)": [6.50, 6.25, 6.75, 6.75],
-            "Weekly Change (bps)": [0, 0, 0, 0]
-        }
-        st.dataframe(pd.DataFrame(repo_data), use_container_width=True)
-
-    # --- TAB 9: INDIAN BOND YIELDS ---
-    with t9:
-        st.header("Indian Government 10-Year Sovereign Bond Yields")
-        df_in_yield = fetch_direct_macro_rate("IN10YT=RR")
-        st.dataframe(df_in_yield, use_container_width=True)
+        st.subheader("Custom scanner (Chartink-style)")
+        st.caption("Default setup mirrors your screenshot: Volume > SMA(Volume,5) × 1.05, plus EMA crossovers.")
+        s_syms = tuple(st.text_area("Scan universe", DEFAULT_UNIVERSE, key="scanuni").replace(",", " ").upper().split())
+        a, b, c = st.columns(3)
+        vol_on = a.checkbox("Volume filter", True)
+        vol_n = a.number_input("SMA period (volume)", 1, 200, 5)
+        vol_mult = a.number_input("× multiplier", value=1.05, step=0.01)
+        use_gain = b.checkbox("Min day gain filter", False)
+        min_gain = b.number_input("Min day gain %", value=3.0, step=0.5)
+        mode = b.radio("Combine crossovers", ["ALL", "ANY"], horizontal=True)
+        lookback = c.number_input("Crossover within last N days", 1, 30, 1)
+        st.write("EMA crossover rules (fast crosses above slow)")
+        rules = st.data_editor(pd.DataFrame({"fast": [1, 1, 3], "slow": [3, 5, 5], "on": [True, True, True]}),
+                               num_rows="dynamic", use_container_width=True, hide_index=True)
+        if st.button("▶ Run scan", type="primary"):
+            with st.spinner("Scanning..."):
+                r = run_scan(s_syms, vol_on, int(vol_n), vol_mult,
+                             [(int(x.fast), int(x.slow), bool(x.on)) for x in rules.itertuples()],
+                             mode, int(lookback), min_gain if use_gain else None)
+            st.success(f"{len(r)} stock(s) match") if len(r) else st.info("No stock matches. Try ANY, or a longer lookback.")
+            if len(r): st.dataframe(r, use_container_width=True, hide_index=True)
 
 if __name__ == "__main__":
     run_app()
